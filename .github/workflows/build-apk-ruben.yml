@@ -1,0 +1,140 @@
+name: Build Dashboarr APK (Ruben)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "ruben/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-ruben-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CI: "true"
+      EXPO_NO_TELEMETRY: "1"
+      EAS_UPDATE_CHANNEL: production
+      RELEASE_TAG: ruben-v1.25.0-20261216
+      APK_NAME: Dashboarr-1.25.0-ruben.apk
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      # Signing plugin (plugins/withAndroidSigning.js) reads .env at prebuild
+      # time. Values come only from Actions secrets; .env is gitignored and
+      # never leaves this runner. No google-services.json and no
+      # DASHBOARR_RELEASE=1: app.config.ts then omits FCM (no push) instead
+      # of failing the release build. Core *arr/Jellyfin control is unaffected.
+      - name: Write signing env from secrets
+        env:
+          KS_PASSWORD: ${{ secrets.RUBEN_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.RUBEN_KEY_PASSWORD }}
+        run: |
+          umask 077
+          {
+            echo "KEYSTORE_PATH=dashboarr-release.keystore"
+            echo "KEYSTORE_PASSWORD=${KS_PASSWORD}"
+            echo "KEYSTORE_ALIAS=dashboarr-ruben"
+            echo "KEY_PASSWORD=${KEY_PASSWORD}"
+          } > .env
+
+      - name: Expo prebuild (android)
+        run: pnpm exec expo prebuild --platform android --clean --no-install
+
+      - name: Place keystore
+        env:
+          KS_BASE64: ${{ secrets.RUBEN_KEYSTORE_BASE64 }}
+        run: |
+          umask 077
+          printf '%s' "$KS_BASE64" | base64 -d > android/app/dashboarr-release.keystore
+          chmod 600 android/app/dashboarr-release.keystore
+          test -s android/app/dashboarr-release.keystore
+
+      - name: Gradle assembleRelease
+        working-directory: android
+        run: >-
+          ./gradlew assembleRelease
+          --parallel --build-cache --max-workers=4
+          -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
+
+      - name: Verify APK
+        run: |
+          set -euo pipefail
+          SRC="android/app/build/outputs/apk/release/app-release.apk"
+          test -s "$SRC"
+          cp "$SRC" "$APK_NAME"
+          sha256sum "$APK_NAME" | tee "$APK_NAME.sha256"
+          ls -la "$APK_NAME"
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)"
+          echo "build-tools: $BT"
+          "$BT/aapt" dump badging "$APK_NAME" | head -5
+          "$BT/apksigner" verify --verbose --print-certs "$APK_NAME"
+          {
+            echo "## Dashboarr APK"
+            echo "- File: $APK_NAME"
+            echo "- Size: $(stat -c%s "$APK_NAME") bytes"
+            echo "- SHA256: $(cut -d' ' -f1 "$APK_NAME.sha256")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboarr-1.25.0-ruben-apk
+          path: |
+            ${{ env.APK_NAME }}
+            ${{ env.APK_NAME }}.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          NOTES="Dashboarr 1.25.0 compilado en GitHub Actions para Ruben. Firma propia (no Play Store ni oficial): no se actualiza sobre esas versiones sin exportar config, desinstalar e importar. Sin FCM/push (sin google-services.json); control Prowlarr/Sonarr/Radarr/qBittorrent/Jellyfin intacto. SHA256 en el archivo .sha256 adjunto."
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$APK_NAME" "$APK_NAME.sha256" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$APK_NAME" "$APK_NAME.sha256" \
+              --target "$GITHUB_SHA" \
+              --title "Dashboarr 1.25.0 (Ruben)" \
+              --notes "$NOTES"
+          fi
+          gh release view "$RELEASE_TAG" --json url,assets \
+            --jq '.url, (.assets[] | .name + " " + (.size|tostring) + " " + .url)'
