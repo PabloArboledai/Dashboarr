@@ -65,7 +65,8 @@ jobs:
       - name: Write signing env from secrets
         env:
           KS_PASSWORD: ${{ secrets.RUBEN_KEYSTORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.RUBEN_KEY_PASSWORD }}
+          # PKCS12 keystore: key password == store password by construction.
+          KEY_PASSWORD: ${{ secrets.RUBEN_KEYSTORE_PASSWORD }}
         run: |
           umask 077
           {
